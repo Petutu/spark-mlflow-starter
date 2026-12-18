@@ -155,19 +155,18 @@ Per-feature PSI against `T0` (values ≥ 0.1 count as drifted):
   median. The job succeeds and the output looks valid, but 15 % of employees are scored with a
   fabricated "average" satisfaction. That is exactly the *silent degradation* monitoring must
   catch, since churn labels arrive only 30 days later.
-- **Why *Dataset Drift Detected* does not fire on `T2` (intended behaviour of our rule).** The
-  batch flag follows the assignment rule: drifted share ≥ 0.3 **or** prediction PSI ≥ 0.2. On
+- **Why *Dataset Drift Detected* does not fire on `T2`.** This is not a tuning choice: the
+  batch flag follows the assignment rule unchanged: drifted share ≥ 0.3 **or** prediction PSI ≥ 0.2. On
   `T2` only 3 of 17 columns drift (0.176) and the prediction PSI is 0.0033, so neither condition
   holds. The reason is the champion itself: the logistic regression is driven mostly by
   `work_mode`, `department`, `compa_ratio` and `seniority_level` (largest coefficients after
   one-hot encoding and scaling: −1.39 … −0.87), none of which drift. Its workload coefficients are small and
   partly cancel out (`avg_daily_hours_7d` −0.26, `avg_daily_hours_30d` +0.36,
   `daily_hours` −0.02), so a uniform +40 % in hours leaves the score distribution almost
-  unchanged (mean probability 0.0117 in T0 → 0.0118 in T2). We keep the rule as specified: the
-  monitor correctly reports that *this* model is robust to the workload shift, and a batch-level
-  drift alarm without any change in model output would be a false positive for the business.
-  The severe input shift is still visible on the dashboard (per-feature PSI 4.41 for
-  `daily_hours`), and the real incident in `T2`, the eNPS null spike, is caught by its own alert.
+  unchanged (mean probability 0.0117 in T0 → 0.0118 in T2). A large PSI on a single column
+  (`daily_hours` 4.41) does not enter the batch decision under this rule; it is visible on the
+  per-feature PSI panel, and the eNPS null spike in `T2` is caught by its own alert.
+  **Open question for the instructor:** should single-feature PSI also drive the batch drift flag?
 - **Risk:** robustness here is partly luck. A champion that relies more on workload (e.g. a
   tree model) would react to the same batch, and the 15 % imputed eNPS values are hidden behind
   a stable-looking prediction distribution. Stable predictions therefore do not mean the batch
