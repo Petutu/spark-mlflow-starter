@@ -63,13 +63,16 @@ switch ($Task) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
     "monitor" {
+        # Prefer the scored T0 reference written by "infer" so prediction drift can be measured.
+        $reference = "data/raw_T0_train.parquet"
+        if (Test-Path "data/predictions_T0_reference.parquet") { $reference = "data/predictions_T0_reference.parquet" }
         docker compose exec -T spark-jupyter python src/04_drift_monitoring.py `
-            --reference data/raw_T0_train.parquet `
+            --reference $reference `
             --current data/predictions_T1_normal.parquet `
             --batch-name T1_normal `
             --html-report reports/drift_T1_normal.html
         docker compose exec -T spark-jupyter python src/04_drift_monitoring.py `
-            --reference data/raw_T0_train.parquet `
+            --reference $reference `
             --current data/predictions_T2_drift.parquet `
             --batch-name T2_drift `
             --html-report reports/drift_T2_drift.html

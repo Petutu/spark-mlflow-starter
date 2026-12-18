@@ -56,9 +56,13 @@ infer:
 	$(EXEC) python src/03_batch_inference.py --input data/raw_T0_train.parquet --output data/predictions_T0_reference.parquet --batch-name T0_reference
 	$(EXEC) python src/03_batch_inference.py --input data/raw_T1_prod_normal.parquet --output data/predictions_T1_normal.parquet --batch-name T1_normal
 	$(EXEC) python src/03_batch_inference.py --input data/raw_T2_prod_drift.parquet --output data/predictions_T2_drift.parquet --batch-name T2_drift
+
+# Prefer the scored T0 reference written by `make infer` so prediction drift can be measured.
+MONITOR_REFERENCE ?= $(if $(wildcard data/predictions_T0_reference.parquet),data/predictions_T0_reference.parquet,data/raw_T0_train.parquet)
+
 monitor:
-	$(EXEC) python src/04_drift_monitoring.py --reference data/raw_T0_train.parquet --current data/predictions_T1_normal.parquet --batch-name T1_normal --html-report reports/drift_T1_normal.html
-	$(EXEC) python src/04_drift_monitoring.py --reference data/raw_T0_train.parquet --current data/predictions_T2_drift.parquet --batch-name T2_drift --html-report reports/drift_T2_drift.html
+	$(EXEC) python src/04_drift_monitoring.py --reference $(MONITOR_REFERENCE) --current data/predictions_T1_normal.parquet --batch-name T1_normal --html-report reports/drift_T1_normal.html
+	$(EXEC) python src/04_drift_monitoring.py --reference $(MONITOR_REFERENCE) --current data/predictions_T2_drift.parquet --batch-name T2_drift --html-report reports/drift_T2_drift.html
 
 test:
 	$(EXEC) pytest -v

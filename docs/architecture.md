@@ -94,19 +94,127 @@ a missing model propagate rather than triggering promotion.
 
 ## 4. Drift Monitoring, Alert Thresholds & Incident Diagnosis (Milestones 3–4)
 
-<!-- TODO: Document your findings when comparing T0 vs T1_normal and T0 vs T2_drift:
-1. Observed PSI values, drifted feature share, and missing-value ratios for T1 vs T2.
-2. Why `03_batch_inference.py` still succeeds without throwing an exception on T2, yet produces shifted predictions.
-3. Recommended remediation steps (upstream DQ gate, retraining vs fixing upstream pipeline).
--->
+> **Run:** real 200-day dataset, champion `models:/corptech_employee_churn@champion` **v1**
+> (logistic regression), `make infer && make monitor`. The reference is the scored T0
+> (`data/predictions_T0_reference.parquet`, 211,051 rows, mean churn probability 0.0117).
+
+### 4.1 How the monitor works (`src/04_drift_monitoring.py`)
+
+1. **Monitored columns (17):** the 16 raw input features shared by `T0`/`T1`/`T2`
+   (3 categorical: `department`, `seniority_level`, `work_mode`; 13 numeric) plus
+   `prediction_proba` (monitored only when *both* reference and current batch contain it). Identifiers,
+   timestamps and the `churned_within_30d` target are never monitored.
+2. **Evidently 0.7.23 report:** `DataDriftPreset(method="psi")` (per-column PSI, column drifts at
+   PSI ≥ 0.1), `ValueDrift(prediction_proba, psi)` and `MissingValueCount(enps_score)`, saved as
+   `reports/drift_<batch>.html`.
+3. **Batch decision:** `dataset_drift_detected = 1` when the drifted-column share ≥ **0.3** or the
+   prediction PSI ≥ **0.2**.
+4. **Sinks:** gauges pushed to Pushgateway (`job="corptech_churn_drift"`, `grouping_key={"batch": …}`)
+   using the metric names in `src/common/config.py`, and one audit row per run in
+   Postgres `mlops_monitoring.drift_runs` (model name/version parsed from the batch's `model_uri`).
+5. **Reference choice:** `make monitor` uses `data/predictions_T0_reference.parquet` when it exists
+   (scored T0, needed for prediction drift), otherwise `data/raw_T0_train.parquet`.
+6. **Guards:** the run fails if the batch has no `daily_hours`, and warns when scoring dropped a
+   monitored input column or when the reference cannot support prediction drift.
+
+### 4.2 Results: `T0` vs `T1_normal` and `T2_drift`
 
 | Batch | Dataset Drift Detected | Drifted Features Share | Prediction Drift PSI | `enps_score` Missing Ratio | Mean `daily_hours` | Mean Predicted Churn Prob |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `T1_normal` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
-| `T2_drift` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
+| `T1_normal` | No (**STABLE**) | 0.118 (2 / 17) | 0.0090 | 0.000 | 5.28 | 0.0099 |
+| `T2_drift` | No (see 4.3) | 0.176 (3 / 17) | 0.0033 | 0.150 (3,117 rows) | 7.40 | 0.0118 |
+
+Grafana alert state after the run: **Upstream eNPS Missing Values Spike** is *firing* for
+`T2_drift` and inactive for `T1_normal`; **Dataset Drift Detected** stays inactive for both.
+
+Per-feature PSI against `T0` (values ≥ 0.1 count as drifted):
+
+| Feature | `T1_normal` | `T2_drift` | Interpretation |
+| :--- | ---: | ---: | :--- |
+| `daily_hours` | 0.0043 | **4.4115** | +40 % covariate shift (mean 5.28 → 7.40 h) |
+| `months_since_promotion` | **0.7051** | **0.7051** | calendar growth, expected |
+| `tenure_years` | **0.2331** | **0.2331** | calendar growth, expected |
+| `enps_score` | 0.0099 | 0.0109 | PSI ignores nulls, so the 15 % NULL spike is invisible to drift |
+| `prediction_proba` | 0.0090 | 0.0033 | model output barely moves (see 4.3) |
+| all other features (incl. 3 categorical) | ≤ 0.012 | ≤ 0.012 | stable |
+
+### 4.3 Diagnosis
+
+- **`T1_normal` is healthy.** Only `tenure_years` and `months_since_promotion` drift, and they do so in
+  every batch: both grow with the calendar date, so a July batch is always "older" than a
+  January–June reference. This is benign drift; it should be excluded from alerting or compared
+  against a rolling reference rather than triggering retraining.
+- **`T2_drift` has two independent incidents:**
+  1. **Covariate shift in `daily_hours`** (PSI 4.41, mean +40 %). Workload rose sharply and
+     employees now sit in a region the model rarely saw during training.
+  2. **Upstream data-quality bug:** 15 % of `enps_score` values are `NULL` (0 % in `T0`/`T1`). PSI
+     cannot see it (nulls are dropped before binning), which is why the dedicated
+     `MissingValueCount` check and the *Upstream eNPS Missing Values Spike* alert (> 5 %) exist.
+- **Why `03_batch_inference.py` does not crash on `T2`:** the registered scikit-learn pipeline
+  contains a median `SimpleImputer`, so `NULL` eNPS values are silently replaced by the training
+  median. The job succeeds and the output looks valid, but 15 % of employees are scored with a
+  fabricated "average" satisfaction. That is exactly the *silent degradation* monitoring must
+  catch, since churn labels arrive only 30 days later.
+- **Why *Dataset Drift Detected* does not fire on `T2`.** This is not a tuning choice: the
+  batch flag follows the assignment rule unchanged: drifted share ≥ 0.3 **or** prediction PSI ≥ 0.2. On
+  `T2` only 3 of 17 columns drift (0.176) and the prediction PSI is 0.0033, so neither condition
+  holds. The reason is the champion itself: the logistic regression is driven mostly by
+  `work_mode`, `department`, `compa_ratio` and `seniority_level` (largest coefficients after
+  one-hot encoding and scaling: −1.39 … −0.87), none of which drift. Its workload coefficients are small and
+  partly cancel out (`avg_daily_hours_7d` −0.26, `avg_daily_hours_30d` +0.36,
+  `daily_hours` −0.02), so a uniform +40 % in hours leaves the score distribution almost
+  unchanged (mean probability 0.0117 in T0 → 0.0118 in T2). A large PSI on a single column
+  (`daily_hours` 4.41) does not enter the batch decision under this rule; it is visible on the
+  per-feature PSI panel, and the eNPS null spike in `T2` is caught by its own alert.
+  **Open question for the instructor:** should single-feature PSI also drive the batch drift flag?
+- **Risk:** robustness here is partly luck. A champion that relies more on workload (e.g. a
+  tree model) would react to the same batch, and the 15 % imputed eNPS values are hidden behind
+  a stable-looking prediction distribution. Stable predictions therefore do not mean the batch
+  is safe to use.
+
+### 4.4 Remediation
+
+1. **Fix upstream first, do not retrain on broken data:** block the batch at ingestion when
+   `enps_score` missing share > 5 % (data-quality gate before Milestone 3), and trace the survey
+   ingestion job that dropped responses.
+2. **Investigate the `daily_hours` shift with the business:** if the higher workload is real and
+   persistent, retrain on recent labelled data once churn labels for the period mature (30 days);
+   if it is a logging/unit error, fix the timesheet pipeline and re-score.
+3. **Reduce false alarms from calendar features:** monitor `tenure_years` /
+   `months_since_promotion` against a rolling reference or exclude them from the drift share.
+4. **Watch single-feature shifts as well as the batch flag:** review the per-feature PSI panel
+   (`daily_hours` 4.41) on every run, and consider also monitoring the engineered rolling features
+   (`avg_daily_hours_7d/30d`) that the model consumes.
+5. **Keep the monitor on every batch:** `make infer && make monitor` after each scoring run; Grafana
+   history (`drift_runs`) documents when the incident began.
 
 ### Grafana Dashboard Screenshots
 
-<!-- TODO: Save compressed PNG screenshots under `docs/images/` and link them below. -->
-- **Healthy Batch (`T1_normal`):** `<!-- TODO: add screenshot link -->`
-- **Drift & DQ Alert (`T2_drift`):** `<!-- TODO: add screenshot link -->`
+Dashboard *CorpTech Churn MLOps — Drift & Data Quality Monitor* after `make infer && make monitor`
+(champion v1).
+
+**Healthy batch (`T1_normal`):** status **STABLE**, drifted share 11.8 % (only the calendar
+features `months_since_promotion` and `tenure_years`), prediction PSI 0.009, 0 % missing eNPS,
+no alert firing for this batch.
+
+![Batch status, drifted share and prediction PSI](images/grafana_status_share_prediction_psi.png)
+
+**Drift & data-quality alert (`T2_drift`):** *Upstream eNPS Missing Values Spike* is **Firing**
+(15 % `NULL` `enps_score`, threshold 5 %), `daily_hours` PSI 4.41, while *Dataset Drift Detected*
+stays **Normal** because the champion's predictions do not move (prediction PSI 0.003, see 4.3).
+
+![Alert rules: eNPS missing-values alert firing, dataset drift normal](images/grafana_alert_rules_t2_firing.png)
+
+![Prediction PSI and enps_score missing ratio per batch](images/grafana_prediction_psi_enps_missing.png)
+
+![Per-feature PSI for T2: daily_hours 4.41](images/grafana_feature_psi_t2_daily_hours.png)
+
+![Per-feature PSI for T2: calendar features](images/grafana_feature_psi_t2_calendar.png)
+
+**Trend & audit history:** mean predicted churn probability stays near 0.01 for both batches while
+the drift share of `T2` remains above `T1`; Postgres `drift_runs` records one row per batch with
+model version 1.
+
+![Mean predicted churn probability and drift share over time](images/grafana_mean_prob_drift_share.png)
+
+![Postgres drift run history](images/grafana_postgres_drift_run_history.png)
