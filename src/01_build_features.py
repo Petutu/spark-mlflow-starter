@@ -1,29 +1,21 @@
-"""Milestone 1: PySpark feature engineering & Feast offline/online materialization.
-
-TODO (Student Deliverable):
-1. Initialize a SparkSession via `src.common.spark_session.get_spark_session`.
-2. Read the input Parquet dataset (default: `data/raw_T0_train.parquet`).
-3. Compute rolling 7-day and 30-day behavioral features per `emp_id` ordered by
-   `event_timestamp` using PySpark `Window` functions (no future leakage!):
-   - `avg_daily_hours_7d`, `avg_daily_hours_30d`
-   - `overtime_days_7d` (days with `daily_hours > 9.0`)
-   - `weekend_work_days_30d`
-   - `avg_billable_ratio_30d`
-   - `created_timestamp` (`current_timestamp()`)
-4. Write the resulting feature table as Parquet to MinIO (`s3a://feast-offline/...`
-   or via pyarrow/s3fs to `s3://feast-offline/...`) ensuring UTC timestamps.
-5. Unless `--skip-materialize` is set:
-   - Run `FeatureStore(repo_path=feast_repo).apply(...)` (or `feast apply`).
-   - Materialize features into Redis online store (`store.materialize(...)`).
-   - Verify a sample `store.get_historical_features(...)` call succeeds without leakage.
-"""
+"""Milestone 1: PySpark feature engineering & Feast offline/online materialization."""
 
 from __future__ import annotations
 
 import argparse
+from datetime import timedelta
 from pathlib import Path
 
-from feature_repo.features import OFFLINE_FEATURES_URI
+import pandas as pd
+from feast import FeatureStore
+
+from feature_repo.features import (
+    OFFLINE_FEATURES_URI,
+    employee_churn_fv,
+    employee_entity,
+)
+from src.common.features import compute_rolling_features
+from src.common.spark_session import get_spark_session
 
 
 def run(
@@ -33,11 +25,59 @@ def run(
     skip_materialize: bool = False,
 ) -> None:
     """Compute PySpark rolling features and materialize them into Feast."""
-    # TODO (Student — Milestone 1): Implement PySpark Window feature engineering
-    # and Feast offline/online materialization.
-    raise NotImplementedError(
-        "TODO (Milestone 1): Implement PySpark rolling features and Feast materialization."
-    )
+    spark = get_spark_session("build-features")
+    try:
+        raw_df = spark.read.parquet(str(input_path))
+        features_df = compute_rolling_features(raw_df)
+
+        # Drop target column from the offline feature table to prevent leakage
+        if "churned_within_30d" in features_df.columns:
+            features_df = features_df.drop("churned_within_30d")
+
+        s3a_uri = output_uri.replace("s3://", "s3a://", 1)
+        features_df.coalesce(1).write.mode("overwrite").parquet(s3a_uri)
+        print(f"Wrote engineered features to {s3a_uri} ({features_df.count():,} rows)")
+    finally:
+        spark.stop()
+
+    if skip_materialize:
+        return
+
+    store = FeatureStore(repo_path=str(feast_repo))
+    store.apply([employee_entity, employee_churn_fv])
+    print("Applied Feast definitions to S3 registry.")
+
+    # Materialize T0 date window into Redis online store
+    spine = pd.read_parquet(input_path, columns=["emp_id", "event_timestamp"])
+    start_date = spine["event_timestamp"].min().to_pydatetime() - timedelta(days=1)
+    end_date = spine["event_timestamp"].max().to_pydatetime() + timedelta(days=1)
+
+    store.materialize(start_date=start_date, end_date=end_date)
+    print(f"Materialized features to Redis for window {start_date.date()} -> {end_date.date()}.")
+
+    # Sanity check 1: Point-in-time historical join
+    sample_spine = spine.head(5)
+    hist_df = store.get_historical_features(
+        entity_df=sample_spine,
+        features=[
+            "employee_churn_features:avg_daily_hours_7d",
+            "employee_churn_features:avg_daily_hours_30d",
+            "employee_churn_features:enps_score",
+        ],
+    ).to_df()
+    nulls = hist_df.isna().sum().to_dict()
+    print(f"Historical join sanity check OK: {len(hist_df)} rows, nulls={nulls}")
+
+    # Sanity check 2: Redis online lookup
+    online = store.get_online_features(
+        features=[
+            "employee_churn_features:avg_daily_hours_7d",
+            "employee_churn_features:avg_daily_hours_30d",
+            "employee_churn_features:enps_score",
+        ],
+        entity_rows=[{"emp_id": "EMP_0001"}],
+    ).to_dict()
+    print(f"Online Redis lookup sanity check (EMP_0001): {online}")
 
 
 def parse_args() -> argparse.Namespace:
