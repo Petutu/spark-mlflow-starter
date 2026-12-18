@@ -33,6 +33,7 @@ dev = [
 
 [dependency-groups]
 dev = [
+    "optuna>=5.1.0",
     "pytest>=8.0.0",
     "ruff>=0.8.0",
 ]

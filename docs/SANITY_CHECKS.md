@@ -99,7 +99,8 @@ After completing `feature_repo/features.py` + `src/01_build_features.py` and run
 After completing `notebooks/sandbox.ipynb` + `src/02_train_model.py` and running `make train`:
 
 1. **Strict Temporal Split (`cutoff_date = 2026-05-15`):**
-   - **Train (`event_timestamp < 2026-05-15`):** `158,434` rows, **`2,246` positives (`1.42%`)** across `84` unique churned employees.
+   - **Before cutoff (`event_timestamp < 2026-05-15`):** `158,434` rows, **`2,246` positives (`1.42%`)** across `84` unique churned employees.
+   - **Fit (`event_timestamp + 30 days < 2026-05-15`):** `123,943` rows, **`1,509` positives (`1.22%`)**. The other `34,491` rows have label windows that reach into validation.
    - **Validation (`event_timestamp >= 2026-05-15`):** `52,617` rows, **`1,016` positives (`1.93%`)** across `50` unique churned employees.
    - *Tip:* Because positive churn rate is imbalanced (~`1.5%`), check class weighting (`class_weight="balanced"` / `scale_pos_weight`) and probability threshold tuning for `business_profit_eur = (TP * 13_000) - (FP * 2_000)`.
    - *Tip:* Include `SimpleImputer(strategy="median")` inside your scikit-learn `Pipeline` so Milestone 3 does not crash when `T2` delivers `15%` `NULL` in `enps_score`.

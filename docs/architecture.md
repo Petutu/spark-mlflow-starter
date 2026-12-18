@@ -44,14 +44,51 @@ flowchart LR
 
 ## 3. Experiment Comparison & Champion Promotion Policy (Milestone 2)
 
-<!-- TODO: Summarize your model comparison from `notebooks/sandbox.ipynb` and your automated promotion rule in `src/02_train_model.py`. -->
+The [sandbox](../notebooks/sandbox.ipynb) and [training job](../src/02_train_model.py)
+use the same 18 Feast features and train-only preprocessing. On the landing-data T0
+snapshot, 123,943 employee-days had complete 30-day label windows before the UTC
+cutoff. We excluded 34,491 overlapping windows and validated on all 52,617 rows
+from May 15 through June 30.
 
-| Model | Temporal Split Cutoff | Validation ROC-AUC | Validation F1 | Business Profit (EUR) | Promoted to `@champion`? |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Logistic Regression (Baseline) | `2026-05-15` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
-| LightGBM (Challenger) | `2026-05-15` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
+| Model | Selected threshold | Validation ROC-AUC | Average precision | Validation F1 | Profit at selected threshold (EUR) | Profit at 13.33% (EUR) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Logistic regression | 15.0264% | 0.8487 | 0.1363 | 0.0912 | 329,000 | 566,000 |
+| LightGBM (original) | 100% | 0.7969 | 0.0655 | 0.0000 | 0 | -352,000 |
+| LightGBM (30 Optuna trials) | 3.4637% | 0.8099 | 0.0806 | 0.1582 | -1,373,000 | -56,000 |
+| Neural network (MLP) | 4.7921% | 0.7229 | 0.0603 | 0.1389 | -10,000 | -67,000 |
+| Neural network (12 Optuna trials) | 0.3465% | 0.8415 | 0.1499 | 0.0563 | -52,225,000 | 248,000 |
+| Gaussian Naive Bayes | 98.3295% | 0.8084 | 0.1091 | 0.0597 | 317,000 | -2,874,000 |
 
-- **Promotion Gate Logic:** <!-- TODO: Describe which metric decides promotion and how MlflowClient handles missing initial @champion -->
+The neural network uses two hidden layers of 32 and 16 ReLU units. Gaussian
+Naive Bayes uses variance smoothing of 0.01 to limit the influence of rare
+one-hot categories. For both, MLflow plots the mean drop in validation average
+precision over three permutations of each original feature.
+
+Optuna maximizes average precision on the last 20% of training dates (March 25 to
+April 14), with a second 30-day label gap. Trial 6 improved inner average precision
+from 0.0403 to 0.0812. Its parameters were refitted on all eligible training rows
+before evaluating the May 15 holdout.
+
+For each model, the training job chooses the cutoff that maximizes
+13,000 × TP − 2,000 × FP on the inner holdout. It evaluates all distinct
+probabilities and 1.0, keeping equal scores together and preferring fewer flags
+on ties. The cutoff stays fixed when the pipeline is refitted on all training rows.
+
+The original LightGBM made no profitable interventions on the inner holdout,
+so its cutoff was 100%. Tuned LightGBM earned €325,000 on that holdout but
+flagged 331 true positives and 2,838 false positives in May–June. The existing
+logistic regression champion (v1, 13.33%) still outperformed all six sandbox
+candidates. Profit is simulated per employee-day, not per unique employee.
+
+The tuned MLP improved validation ranking, but its selected threshold did not
+transfer after refitting: it flagged 967 positives and 32,398 negatives on the
+outer holdout. The fixed 13.33% comparator was profitable on the same scores.
+
+**Promotion gate:** Rank by business profit, then ROC-AUC. If the registered model
+or alias does not exist, register the winner and assign the alias. Otherwise, load
+the aliased version and rescore it on the same validation rows. Only a strictly
+better result creates a version and moves the alias. Registry errors other than
+a missing model propagate rather than triggering promotion.
 
 ---
 

@@ -39,3 +39,6 @@ logs/
 
 # Temporary handoff notes
 HANDOFF_PROMPT.md
+
+# VS Code settings
+.vscode

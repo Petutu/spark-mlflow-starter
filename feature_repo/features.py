@@ -7,6 +7,7 @@ from datetime import timedelta
 
 from feast import Entity, FeatureView, Field, FileSource
 from feast.types import Float64, Int64, String
+from feast.value_type import ValueType
 
 OFFLINE_FEATURES_URI = "s3://feast-offline/features/employee_churn_features.parquet"
 S3_ENDPOINT_URL = os.getenv("FEAST_S3_ENDPOINT_URL", "http://minio:9000")
@@ -15,6 +16,7 @@ DEFAULT_FEATURE_TTL = timedelta(days=365)
 employee_entity = Entity(
     name="emp_id",
     join_keys=["emp_id"],
+    value_type=ValueType.STRING,
     description="Unique CorpTech employee identifier",
 )
 

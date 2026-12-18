@@ -72,6 +72,56 @@ make monitor
 
 *(On Windows without GNU `make`, substitute `.\scripts\run.ps1 -Task <task>`.)*
 
+### Checking the training run
+
+After the feature build, run [the sandbox](../notebooks/sandbox.ipynb) in JupyterLab
+to compare logistic regression, original and tuned LightGBM, original and tuned
+neural networks, and Gaussian Naive Bayes in
+`corptech-employee-churn-sandbox` without registering them.
+The training command logs four model families to `corptech-employee-churn`.
+If that experiment is soft-deleted, training uses a numbered replacement
+(`corptech-employee-churn-2`, then `-3` if needed) without restoring old runs.
+The registered model name and champion comparison stay the same.
+An enabled Optuna search replaces that model family's original candidate.
+The file store joins
+T0 in batches of 4,000 requests to limit memory use; allow several minutes.
+
+In [MLflow](http://localhost:5000), check each run's metrics, feature list,
+`feature_importance.png` and model signature. The first run registers the best pipeline.
+Repeating the command on identical data should leave the model version unchanged.
+For another cutoff, run
+`docker compose exec -T spark-jupyter python src/02_train_model.py --cutoff-date YYYY-MM-DD`.
+Both classes must be present before the 30-day label gap and in validation.
+
+### Automatic profit thresholds
+
+The training job and notebook select a threshold for each pipeline automatically,
+even when Optuna is disabled. The last 20% of training dates are reserved for
+threshold selection, with a 30-day gap before them. Both sides of this inner
+split need both churn classes. The outer validation period is never used to
+choose the threshold.
+
+In MLflow, check `threshold` (a probability, not a percent), `inner_cutoff` and
+`inner_business_profit_eur`. Compare `business_profit_eur` with
+`break_even_profit_eur` to see how the learned threshold performed against
+13.33% on the same outer validation scores. The fitted pipeline applies its
+threshold in `predict()`; do not threshold `predict_proba()` a second time.
+
+### Optional LightGBM and neural network tuning
+
+Optuna is in the uv dev group (`uv sync --frozen --dev`). Rebuild the
+`spark-jupyter` image if it predates the dependency. To run the same searches
+as the notebook with the usual champion gate:
+
+```bash
+docker compose exec -T spark-jupyter python src/02_train_model.py --optuna-trials 30 --mlp-optuna-trials 12
+```
+
+Each flag controls its own search. Omit it or pass zero to keep that model's
+original hyperparameters. Trial 0 uses the original configuration. Check `optuna_trials.json` for each
+trial's parameters and inner average precision. The profit threshold is selected
+after Optuna chooses the tree settings, using the same inner holdout.
+
 ---
 
 ## 4. Service Endpoints & Default Credentials

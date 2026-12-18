@@ -1,37 +1,68 @@
-"""Milestone 2: Leak-free training via Feast, MLflow tracking & @champion promotion.
-
-TODO (Student Deliverable):
-1. Load the labeled entity spine `(emp_id, event_timestamp, churned_within_30d)`
-   from `--entity-input` (`data/raw_T0_train.parquet`).
-2. Pull point-in-time-correct training features via `FeatureStore.get_historical_features(...)`.
-3. Split strictly by time using `--cutoff-date` (e.g. train < cutoff, val >= cutoff)
-   — NEVER use random `train_test_split` on temporal employee data!
-4. Train candidate models explored in `notebooks/sandbox.ipynb` (e.g., Logistic Regression
-   baseline vs. LightGBM classifier inside a scikit-learn preprocessing `Pipeline`).
-   Note: The real 200-day Cloudflare R2 dataset has an imbalanced ~1–2% 30-day churn rate,
-   so consider `class_weight="balanced"` / `scale_pos_weight` and decision-threshold tuning
-   for `business_profit_eur`.
-5. Evaluate on the temporal validation set:
-   - `roc_auc`
-   - `f1`
-   - `business_profit_eur` (`TP * 13_000 - FP * 2_000`, assuming EUR 15,000 replacement cost
-     saved per retained churner minus EUR 2,000 retention incentive per flagged employee).
-6. Log parameters, metrics, a feature-importance Matplotlib PNG artifact, and model
-   input/output signature (`mlflow.models.infer_signature`) to MLflow.
-7. Compare candidate against the current `models:/<model_name>@<champion_alias>` (if one
-   exists); if better (e.g., higher `business_profit_eur` or `roc_auc`), register the new
-   version and move the `@champion` alias via `MlflowClient().set_registered_model_alias(...)`.
-"""
+"""Milestone 2: train on Feast history and promote the best MLflow challenger."""
 
 from __future__ import annotations
 
 import argparse
+from itertools import count
 from pathlib import Path
 
-from src.common.config import Settings
+import mlflow
+from mlflow.exceptions import MlflowException
+from mlflow.tracking import MlflowClient
 
-RETENTION_SAVINGS_EUR = 13_000.0  # 15,000 replacement cost avoided - 2,000 intervention cost
-INTERVENTION_COST_EUR = 2_000.0
+from src.common.config import Settings
+from src.common.training import Result, Split, candidates, evaluate, experiment, load_split
+
+
+def activate_training_experiment(experiment_name: str) -> None:
+    """Reuse an active experiment or open a fresh one without restoring deleted runs."""
+    client = MlflowClient()
+    for generation in count(1):
+        name = experiment_name if generation == 1 else f"{experiment_name}-{generation}"
+        experiment = client.get_experiment_by_name(name)
+        if experiment is None:
+            try:
+                experiment_id = client.create_experiment(name)
+            except MlflowException as exc:
+                if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+                    raise
+                # Another training process may have created this experiment first.
+                experiment = client.get_experiment_by_name(name)
+                if experiment is None:
+                    raise
+            else:
+                mlflow.set_experiment(experiment_id=experiment_id)
+                break
+        if experiment.lifecycle_stage == "active":
+            mlflow.set_experiment(experiment_id=experiment.experiment_id)
+            break
+    if name != experiment_name:
+        print(f"Using MLflow experiment {name!r} in place of deleted {experiment_name!r}.")
+
+
+def promote(best: Result, split: Split, model_name: str, champion_alias: str) -> None:
+    """Compare on identical validation rows, never against a stale run metric."""
+    client = MlflowClient()
+    try:
+        version = client.get_registered_model(model_name).aliases.get(champion_alias)
+    except MlflowException as exc:
+        if exc.error_code != "RESOURCE_DOES_NOT_EXIST":
+            raise
+        version = None
+
+    if version is not None:
+        # Pin the resolved version so we know exactly which model was evaluated.
+        uri = f"models:/{model_name}/{version}"
+        champion = mlflow.sklearn.load_model(uri)
+        incumbent = Result(champion_alias, uri, evaluate(champion, split.validation))
+        print(f"Current {uri}: {incumbent.metrics}")
+        if best.score <= incumbent.score:
+            print(f"Keeping @{champion_alias} version {version}.")
+            return
+
+    registered = mlflow.register_model(best.model_uri, model_name)
+    client.set_registered_model_alias(model_name, champion_alias, registered.version)
+    print(f"Promoted {best.name} to models:/{model_name}@{champion_alias} v{registered.version}.")
 
 
 def run(
@@ -41,13 +72,27 @@ def run(
     model_name: str,
     champion_alias: str,
     cutoff_date: str,
+    optuna_trials: int = 0,
+    mlp_optuna_trials: int = 0,
 ) -> None:
     """Train model using Feast historical features and promote @champion in MLflow."""
-    # TODO (Student — Milestone 2): Implement Feast historical join, temporal split,
-    # model training, MLflow logging, and automated @champion promotion.
-    raise NotImplementedError(
-        "TODO (Milestone 2): Implement Feast training, MLflow logging, and @champion promotion."
-    )
+    if optuna_trials < 0:
+        raise ValueError("--optuna-trials must be non-negative.")
+    if mlp_optuna_trials < 0:
+        raise ValueError("--mlp-optuna-trials must be non-negative.")
+    split = load_split(entity_input, feast_repo, cutoff_date)
+    mlflow.set_tracking_uri(Settings.from_env().mlflow_tracking_uri)
+    activate_training_experiment(experiment_name)
+    results = []
+    trial_budgets = {"lightgbm": optuna_trials, "neural_network": mlp_optuna_trials}
+    for name, model in candidates().items():
+        trials = trial_budgets.get(name, 0)
+        result = experiment(
+            f"{name}_optuna" if trials else name, model, split, optuna_trials=trials
+        )
+        print(f"{result.name}: {result.metrics}")
+        results.append(result)
+    promote(max(results, key=lambda result: result.score), split, model_name, champion_alias)
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,6 +132,18 @@ def parse_args() -> argparse.Namespace:
         default="2026-05-15",
         help="Temporal train/validation cutoff date YYYY-MM-DD (default: 2026-05-15).",
     )
+    parser.add_argument(
+        "--optuna-trials",
+        type=int,
+        default=0,
+        help="LightGBM trials for average precision; 0 skips only the hyperparameter search.",
+    )
+    parser.add_argument(
+        "--mlp-optuna-trials",
+        type=int,
+        default=0,
+        help="Neural network trials for average precision; 0 skips the search (default).",
+    )
     return parser.parse_args()
 
 
@@ -99,4 +156,6 @@ if __name__ == "__main__":
         model_name=args.model_name,
         champion_alias=args.champion_alias,
         cutoff_date=args.cutoff_date,
+        optuna_trials=args.optuna_trials,
+        mlp_optuna_trials=args.mlp_optuna_trials,
     )
