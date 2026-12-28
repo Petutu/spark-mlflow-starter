@@ -44,32 +44,33 @@ switch ($Task) {
     "build-features" { docker compose exec -T spark-jupyter python src/01_build_features.py }
     "train" { docker compose exec -T spark-jupyter python src/02_train_model.py }
     "infer" {
-    docker compose exec -T spark-jupyter python src/03_batch_inference.py `
-        --input data/raw_T0_train.parquet `
-        --output data/predictions_T0_reference.parquet `
-        --batch-name T0_reference
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    docker compose exec -T spark-jupyter python src/03_batch_inference.py `
-        --input data/raw_T1_prod_normal.parquet `
-        --output data/predictions_T1_normal.parquet `
-        --batch-name T1_normal
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    docker compose exec -T spark-jupyter python src/03_batch_inference.py `
-        --input data/raw_T2_prod_drift.parquet `
-        --output data/predictions_T2_drift.parquet `
-        --batch-name T2_drift
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+        docker compose exec -T spark-jupyter python src/03_batch_inference.py `
+            --input data/raw_T0_train.parquet `
+            --output data/predictions_T0_reference.parquet `
+            --batch-name T0_reference
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        docker compose exec -T spark-jupyter python src/03_batch_inference.py `
+            --input data/raw_T1_prod_normal.parquet `
+            --output data/predictions_T1_normal.parquet `
+            --batch-name T1_normal
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        docker compose exec -T spark-jupyter python src/03_batch_inference.py `
+            --input data/raw_T2_prod_drift.parquet `
+            --output data/predictions_T2_drift.parquet `
+            --batch-name T2_drift
+    }
     "monitor" {
+        # The scored T0 reference from "infer" is needed to measure prediction drift.
+        $reference = "data/raw_T0_train.parquet"
+        if (Test-Path "data/predictions_T0_reference.parquet") { $reference = "data/predictions_T0_reference.parquet" }
         docker compose exec -T spark-jupyter python src/04_drift_monitoring.py `
-            --reference data/raw_T0_train.parquet `
+            --reference $reference `
             --current data/predictions_T1_normal.parquet `
             --batch-name T1_normal `
             --html-report reports/drift_T1_normal.html
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         docker compose exec -T spark-jupyter python src/04_drift_monitoring.py `
-            --reference data/raw_T0_train.parquet `
+            --reference $reference `
             --current data/predictions_T2_drift.parquet `
             --batch-name T2_drift `
             --html-report reports/drift_T2_drift.html
