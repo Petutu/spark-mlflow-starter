@@ -122,6 +122,40 @@ original hyperparameters. Trial 0 uses the original configuration. Check `optuna
 trial's parameters and inner average precision. The profit threshold is selected
 after Optuna chooses the tree settings, using the same inner holdout.
 
+### Running drift monitoring (Milestone 4)
+
+`make monitor` compares the reference against both scored batches, writes
+`reports/drift_T1_normal.html` and `reports/drift_T2_drift.html`, pushes gauges to
+Pushgateway and appends one row per batch to Postgres `drift_runs`.
+
+- **Reference:** `data/predictions_T0_reference.parquet` (scored T0) is used when present,
+  otherwise `data/raw_T0_train.parquet`. Without a scored reference the prediction drift PSI
+  is `0` and the script prints a warning. Override with
+  `make monitor MONITOR_REFERENCE=path/to/reference.parquet`.
+- **Before predictions exist** you can monitor the raw batches directly:
+  ```bash
+  docker compose exec -T spark-jupyter python src/04_drift_monitoring.py \
+    --reference data/raw_T0_train.parquet --current data/raw_T2_prod_drift.parquet \
+    --batch-name T2_drift --html-report reports/drift_T2_drift.html
+  ```
+- **Verify the sinks:**
+  ```bash
+  curl -fsS http://localhost:9091/metrics | grep '^mlops_'
+  docker compose exec -T postgres psql -U mlops -d mlops_monitoring -c \
+    "SELECT batch_name, model_version, dataset_drift_detected, round(max_feature_psi::numeric, 3) AS max_psi, round(enps_missing_ratio::numeric, 3) AS enps_null, evaluated_at FROM drift_runs ORDER BY id;"
+  ```
+- **Grafana:** dashboard *CorpTech Churn MLOps — Drift & Data Quality Monitor*
+  (folder *MLOps Monitoring*). Alerts evaluate every 10 s; on `T2_drift` expect
+  *Upstream eNPS Missing Values Spike* (> 5 % nulls) and, with prediction drift,
+  *Dataset Drift Detected*.
+- **Reset monitoring state** (for clean screenshots): Pushgateway keeps the last push per batch
+  until deleted, and `drift_runs` keeps every run.
+  ```bash
+  curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T1_normal
+  curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T2_drift
+  docker compose exec -T postgres psql -U mlops -d mlops_monitoring -c "TRUNCATE drift_runs;"
+  ```
+
 ---
 
 ## 4. Service Endpoints & Default Credentials
@@ -153,4 +187,21 @@ make lint
 docker compose logs -f grafana mlflow
 ```
 
-<!-- TODO (Student): Add notes on any port conflicts, Feast S3 registry debugging, or Grafana alert reload steps you encountered. -->
+### Known issues
+
+- **macOS: port 5000 is taken by AirPlay Receiver.** Set `MLFLOW_PORT=5001` in `.env` and use
+  `http://localhost:5001`. Containers keep using `http://mlflow:5000` internally.
+- **MLflow UI returns 403 "Invalid Host header".** MLflow only accepts the hosts listed in
+  `MLFLOW_SERVER_ALLOWED_HOSTS` (`docker-compose.yml`); the host port from `MLFLOW_PORT` must be
+  included, then run `docker compose up -d mlflow`.
+- **Container exits with code 137 (out of memory).** Feast point-in-time joins over the full
+  `T0` need several GB. Raise Docker Desktop memory (Settings → Resources → Memory, e.g. 10–12 GB)
+  and stop unrelated containers.
+- **`ModuleNotFoundError: optuna`** after pulling Milestone 2: rebuild the image with
+  `docker compose build spark-jupyter && docker compose up -d spark-jupyter`.
+- **`No such file or directory: /opt/workspace/pyproject.toml` after `git pull`:** `pyproject.toml`,
+  `uv.lock` and `Makefile` are bind-mounted as single files, and git replaces them with new files,
+  leaving the container on the stale copy. Recreate it: `docker compose up -d --force-recreate spark-jupyter`.
+- **R2 download returns `AccessDenied`:** the student key authenticates but lacks bucket
+  permissions; ask the instructor for new credentials, or copy a verified `data/landing/`
+  from a teammate and run `./scripts/download_data.sh --verify-only` then `make seed-data`.
