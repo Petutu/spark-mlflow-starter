@@ -72,55 +72,38 @@ make monitor
 
 *(On Windows without GNU `make`, substitute `.\scripts\run.ps1 -Task <task>`.)*
 
-### Checking the training run
+### Checking the training run (Milestone 2)
 
-After the feature build, run [the sandbox](../notebooks/sandbox.ipynb) in JupyterLab
-to compare logistic regression, original and tuned LightGBM, original and tuned
-neural networks, and Gaussian Naive Bayes in
-`corptech-employee-churn-sandbox` without registering them.
-The training command logs four model families to `corptech-employee-churn`.
-If that experiment is soft-deleted, training uses a numbered replacement
-(`corptech-employee-churn-2`, then `-3` if needed) without restoring old runs.
-The registered model name and champion comparison stay the same.
-An enabled Optuna search replaces that model family's original candidate.
-The file store joins
-T0 in batches of 4,000 requests to limit memory use; allow several minutes.
+`make train` fits a logistic regression and a LightGBM pipeline on `T0` rows before
+`--cutoff-date` (default `2026-05-15`) and validates both on the rows from that date on. The
+Feast historical join is requested in chunks of 20,000 rows to bound memory; it takes about five
+minutes for the full `T0`.
 
-In [MLflow](http://localhost:5000), check each run's metrics, feature list,
-`feature_importance.png` and model signature. The first run registers the best pipeline.
-Repeating the command on identical data should leave the model version unchanged.
-For another cutoff, run
-`docker compose exec -T spark-jupyter python src/02_train_model.py --cutoff-date YYYY-MM-DD`.
-Both classes must be present before the 30-day label gap and in validation.
+In [MLflow](http://localhost:5000), experiment `corptech-employee-churn`, each run carries the
+hyperparameters, the feature list, `roc_auc`, `f1`, `business_profit_eur`,
+`feature_importance.png` and the model with its signature. The `threshold` parameter is the
+probability cut-off chosen on the last 30 training days; it is stored inside the pipeline, so
+`predict()` already applies it.
 
-### Automatic profit thresholds
-
-The training job and notebook select a threshold for each pipeline automatically,
-even when Optuna is disabled. The last 20% of training dates are reserved for
-threshold selection, with a 30-day gap before them. Both sides of this inner
-split need both churn classes. The outer validation period is never used to
-choose the threshold.
-
-In MLflow, check `threshold` (a probability, not a percent), `inner_cutoff` and
-`inner_business_profit_eur`. Compare `business_profit_eur` with
-`break_even_profit_eur` to see how the learned threshold performed against
-13.33% on the same outer validation scores. The fitted pipeline applies its
-threshold in `predict()`; do not threshold `predict_proba()` a second time.
-
-### Optional LightGBM and neural network tuning
-
-Optuna is in the uv dev group (`uv sync --frozen --dev`). Rebuild the
-`spark-jupyter` image if it predates the dependency. To run the same searches
-as the notebook with the usual champion gate:
+The more profitable run is compared with the current `@champion`, rescored on the same
+validation rows. It is registered and takes the alias only if it earns strictly more, so running
+the command twice on the same data leaves the registry unchanged.
 
 ```bash
-docker compose exec -T spark-jupyter python src/02_train_model.py --optuna-trials 30 --mlp-optuna-trials 12
+# Another cutoff:
+docker compose exec -T spark-jupyter python src/02_train_model.py --cutoff-date 2026-05-01
 ```
 
-Each flag controls its own search. Omit it or pass zero to keep that model's
-original hyperparameters. Trial 0 uses the original configuration. Check `optuna_trials.json` for each
-trial's parameters and inner average precision. The profit threshold is selected
-after Optuna chooses the tree settings, using the same inner holdout.
+[`notebooks/sandbox.ipynb`](../notebooks/sandbox.ipynb) runs the same comparison interactively,
+logs to `corptech-employee-churn-sandbox` and registers nothing.
+
+### Scoring batches (Milestone 3)
+
+`make infer` scores `T0` (as the monitoring reference), `T1` and `T2` with
+`models:/corptech_employee_churn@champion` and writes `data/predictions_*.parquet`. Each file
+keeps the input columns and adds `prediction`, `prediction_proba`, `batch_name`, `model_uri` and
+the resolved `model_version`. Rolling features are computed on the batch itself, so the first
+days of a batch have shorter windows than in training.
 
 ### Running drift monitoring (Milestone 4)
 
@@ -149,7 +132,8 @@ Pushgateway and appends one row per batch to Postgres `drift_runs`.
   *Upstream eNPS Missing Values Spike* (> 5 % nulls) and, with prediction drift,
   *Dataset Drift Detected*.
 - **Reset monitoring state** (for clean screenshots): Pushgateway keeps the last push per batch
-  until deleted, and `drift_runs` keeps every run.
+  until deleted, and `drift_runs` keeps every run. The alert rules take the maximum over all
+  batches, so to show `T1_normal` on its own, reset first and run the monitor for that batch only.
   ```bash
   curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T1_normal
   curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T2_drift
@@ -194,11 +178,12 @@ docker compose logs -f grafana mlflow
 - **MLflow UI returns 403 "Invalid Host header".** MLflow only accepts the hosts listed in
   `MLFLOW_SERVER_ALLOWED_HOSTS` (`docker-compose.yml`); the host port from `MLFLOW_PORT` must be
   included, then run `docker compose up -d mlflow`.
-- **Container exits with code 137 (out of memory).** Feast point-in-time joins over the full
-  `T0` need several GB. Raise Docker Desktop memory (Settings → Resources → Memory, e.g. 10–12 GB)
-  and stop unrelated containers.
-- **`ModuleNotFoundError: optuna`** after pulling Milestone 2: rebuild the image with
-  `docker compose build spark-jupyter && docker compose up -d spark-jupyter`.
+- **Container exits with code 137 (out of memory).** The Feast point-in-time join is the heaviest
+  step. Lower `JOIN_CHUNK_ROWS` in `src/common/training.py` or raise Docker Desktop memory
+  (Settings → Resources → Memory).
+- **`UntrustedTypesFoundException` when logging a model.** MLflow stores scikit-learn models with
+  skops, which only accepts allow-listed types. Add the reported type to `SKOPS_TRUSTED_TYPES` in
+  `src/common/training.py`.
 - **`No such file or directory: /opt/workspace/pyproject.toml` after `git pull`:** `pyproject.toml`,
   `uv.lock` and `Makefile` are bind-mounted as single files, and git replaces them with new files,
   leaving the container on the stale copy. Recreate it: `docker compose up -d --force-recreate spark-jupyter`.
