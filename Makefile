@@ -57,7 +57,7 @@ infer:
 	$(EXEC) python src/03_batch_inference.py --input data/raw_T1_prod_normal.parquet --output data/predictions_T1_normal.parquet --batch-name T1_normal
 	$(EXEC) python src/03_batch_inference.py --input data/raw_T2_prod_drift.parquet --output data/predictions_T2_drift.parquet --batch-name T2_drift
 
-# Prefer the scored T0 reference written by `make infer` so prediction drift can be measured.
+# The scored T0 reference from `make infer` is needed to measure prediction drift.
 MONITOR_REFERENCE ?= $(if $(wildcard data/predictions_T0_reference.parquet),data/predictions_T0_reference.parquet,data/raw_T0_train.parquet)
 
 monitor:
